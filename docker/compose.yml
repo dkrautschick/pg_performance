@@ -1,9 +1,11 @@
-# PostgreSQL 18 + pgvector + pg_wait_sampling + pg_stat_kcache, configured for the demos.
+# PostgreSQL 19 + pgvector 1.0 + pg_wait_sampling + pg_stat_kcache, configured for the demos.
 #   docker compose --env-file .env -f docker/compose.yml up -d --build --wait
+# The server is pinned to one CPU core (PG_CPUSET) so queueing shows up the same way on any machine;
+# the clients (psql, pgbench, the latency proxy) run on the host and use the other cores.
 services:
   postgres:
     build: .
-    image: pg-performance-lab:18
+    image: pg-performance-lab:19
     container_name: pg_performance
     environment:
       POSTGRES_PASSWORD: ${PG_PASSWORD:-perf}
@@ -14,6 +16,7 @@ services:
     volumes:
       - ./perf.conf:/etc/postgresql/perf.conf:ro
       - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    cpuset: "${PG_CPUSET:-0}"
     shm_size: 1g
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ${PG_DB:-perfdb}"]
