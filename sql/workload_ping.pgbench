@@ -1,0 +1,2 @@
+-- One round trip and nothing else: what the protocol and the network cost per call
+SELECT 1;

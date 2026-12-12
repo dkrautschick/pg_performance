@@ -39,7 +39,8 @@ with r as (
 select variant, pg_size_pretty(bytes) as index_size, round(recall, 3) as recall_at_10 from r"
 
 say "Binary quantization lives on oversampling: N candidates by Hamming distance, re-ranked by the real distance"
-echo "  (hnsw.ef_search must be >= N, otherwise the index hands over at most ef_search candidates)"
+echo "  (with hnsw.iterative_scan = off, the default before pgvector 1.0, the index hands over at most ef_search"
+echo "   candidates, so ef_search must be >= N; the loop sets it to N either way)"
 printf '\n  %10s %12s %8s\n' candidates ms_per_query recall
 printf '  %10s %12s %8s\n' ---------- ------------ --------
 for c in ${OVERSAMPLE:-40 200 1000}; do

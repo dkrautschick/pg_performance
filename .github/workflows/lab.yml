@@ -1,0 +1,73 @@
+# Builds the Docker stack and runs every demo in reduced mode, so the repository notices when
+# PostgreSQL, pgvector or an extension changes underneath it (pgvector 1.0 changed a default
+# the blog post depends on; this is how the next one gets caught). Weekly, and on every push.
+name: lab
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+
+defaults:
+  run:
+    shell: bash          # explicit shell = bash -eo pipefail, so "run_all.sh | tee" fails when run_all.sh fails
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -x -e SC1091,SC2016 scripts/*.sh
+
+  demos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUN_SECONDS: "4"
+      SECS: "3"
+      STEPS: "1 8 32"
+      VEC_ROWS: "20000"
+      OVERSAMPLE: "40 400"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PostgreSQL 19 client tools (psql, pgbench) from PGDG
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q postgresql-19 python3-numpy
+          sudo systemctl stop postgresql || true          # the server under test runs in Docker
+          echo "/usr/lib/postgresql/19/bin" >> "$GITHUB_PATH"
+
+      - name: Start the stack
+        run: |
+          cp .env.example .env
+          docker compose --env-file .env -f docker/compose.yml up -d --build --wait
+
+      - name: Run all demos
+        run: |
+          chmod +x scripts/*.sh tools/*.py
+          scripts/run_all.sh 2>&1 | tee run_all.txt
+
+      - name: Check the findings the blog post relies on
+        run: |
+          grep -q "vector             | 1\." run_all.txt || { echo "pgvector is not 1.x any more: re-check BLOG.md"; exit 1; }
+          grep -q "of the experience is invisible to pg_stat_statements" run_all.txt
+          grep -q "iterative_scan = off (default < 1.0)" run_all.txt
+
+      - name: Cleanup
+        if: always()
+        run: |
+          scripts/99_cleanup.sh || true
+          docker compose -f docker/compose.yml down -v
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run_all-output
+          path: run_all.txt

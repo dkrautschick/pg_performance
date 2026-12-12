@@ -3,8 +3,9 @@
 ### What a two-part talk at DOAG 2013 taught me about response time, why it matters more for vector search than it ever did for OLTP, and what the coming GPUs will not change
 
 *Every number in this post was measured with the scripts in the companion repository
-[dkrautschick/pg_performance](https://github.com/dkrautschick/pg_performance), on a deliberately small box (one vCPU, 3 GB of RAM,
-PostgreSQL 18.6, pgvector 0.8.7). Your numbers will be different. The shapes will not, and the shapes are the point.*
+[dkrautschick/pg_performance](https://github.com/dkrautschick/pg_performance), on PostgreSQL 19.0 and pgvector 1.0.0 in the repository's
+Docker stack, with the server deliberately pinned to a single CPU core and the clients on a second one. Your numbers will be different.
+The shapes will not, and the shapes are the point.*
 
 ## Nuremberg, November 2013
 
@@ -62,19 +63,20 @@ Millsap's second move: averages lie in exactly the way users do not. He shows tw
 In one, nine of ten are under a second. In the other, only six are. Same average, very different Monday.
 
 `scripts/20_percentiles.sh` runs pgbench's TPC-B-like transaction for 15 seconds with four clients, logs every single transaction and summarises
-the same 16,067 experiences two ways:
+the same 29,213 experiences two ways:
 
 | | ms |
 |---|---|
-| mean | 3.70 |
-| median (p50) | 3.44 |
-| p90 | 4.81 |
-| p99 | 8.44 |
-| p99.9 | 15.22 |
-| max | 19.36 |
+| mean | 2.05 |
+| median (p50) | 1.77 |
+| p90 | 2.97 |
+| p99 | 5.91 |
+| p99.9 | 9.85 |
+| max | 15.19 |
 
-One transaction in a hundred takes more than twice the average. One in a thousand takes four times as long. In an earlier run of the same
-script, where the `CHECKPOINT` halfway through hit harder, the maximum was 61 ms. The mean barely moved.
+One transaction in a hundred takes almost three times the average. One in a thousand takes nearly five times as long. Run the script twice
+and the maximum moves a lot more than the mean does (another run on the same stack ended at 31 ms, mean 1.87 ms), because the tail is
+where the `CHECKPOINT` halfway through, the autovacuum and the neighbour on the same core show up.
 
 Now the uncomfortable part: `pg_stat_statements`, the extension every PostgreSQL monitoring tool is built on, stores `mean_exec_time`,
 `stddev_exec_time`, `min_exec_time` and `max_exec_time`. No percentiles, and a standard deviation does not help much for distributions with a
@@ -144,18 +146,18 @@ all of them are everywhere.
 
 ### A profile, read like an invoice (`10_profile.sh`)
 
-The script resets all statistics and runs a mixed workload for 15 seconds on the one-vCPU box: four clients doing TPC-B transactions, two
-doing primary-key lookups, one running a small report (`WHERE bid = $1 ORDER BY abalance DESC LIMIT 10`, no index on `bid`). Then it prints
-four views of the same 15 seconds.
+The script resets all statistics and runs a mixed workload for 15 seconds against the one-core server: four clients doing TPC-B transactions,
+two doing primary-key lookups, one running a small report (`WHERE bid = $1 ORDER BY abalance DESC LIMIT 10`, no index on `bid`). Then it
+prints four views of the same 15 seconds.
 
 **View 1, the dashboard.** All wait samples of all client backends, summed. This is what most monitoring shows:
 
 | spent on | share |
 |---|---|
-| CPU | 79.5% |
-| Lock:transactionid | 11.6% |
-| IO:AioIoCompletion | 5.9% |
-| everything else | 3.0% |
+| CPU | 80.6% |
+| Lock:transactionid | 9.5% |
+| IO:AioIoCompletion | 6.4% |
+| everything else | 3.5% |
 
 The obvious conclusions: "the box is CPU bound, buy more cores" and "we have a locking problem". Both are statements about the *system*.
 Remember Millsap's payroll job: a monitoring tool said the system's bottleneck was latch waits, the team spent months on latches, and the
@@ -165,12 +167,12 @@ payroll job's own profile showed latches were 1.2% of *its* time. Its real probl
 
 | statement | calls | total ms | % | mean ms | blocks/call | rows/call |
 |---|---|---|---|---|---|---|
-| `SELECT ... WHERE bid = $1 ORDER BY ...` | 73 | 14,986 | 68.8 | 205.3 | 16,576 | 10 |
-| `UPDATE pgbench_branches ...` | 4,501 | 5,153 | 23.6 | 1.15 | 5 | 1 |
-| `UPDATE pgbench_tellers ...` | 4,501 | 734 | 3.4 | 0.16 | 5 | 1 |
-| `SELECT abalance ... WHERE aid = $1` | 42,847 | 451 | 2.1 | 0.011 | 4 | 1 |
+| `SELECT ... WHERE bid = $1 ORDER BY ...` | 81 | 14,957 | 71.1 | 184.7 | 16,568 | 10 |
+| `UPDATE pgbench_branches ...` | 12,195 | 3,981 | 18.9 | 0.33 | 5 | 1 |
+| `UPDATE pgbench_tellers ...` | 12,195 | 842 | 4.0 | 0.07 | 5 | 1 |
+| `SELECT abalance ... WHERE aid = $1` | 65,152 | 546 | 2.6 | 0.008 | 4 | 1 |
 
-The top line is where the money went: 73 executions of a report, 69% of all database time. And the line carries its own diagnosis: 16,576
+The top line is where the money went: 81 executions of a report, 71% of all database time. And the line carries its own diagnosis: 16,568
 buffer visits to return 10 rows. That is Millsap's "efficiency" example almost literally (his had 7,428,322 buffer touches for a 698-row
 result). Second line: the branch update, cheap per call but expensive in total.
 
@@ -178,34 +180,40 @@ result). Second line: the branch update, cheap per call but expensive in total.
 
 | statement | spent on | share of the statement |
 |---|---|---|
-| the report | CPU | 96.5% |
-| `UPDATE pgbench_branches` | Lock:transactionid | 94.9% |
-| `UPDATE pgbench_tellers` | Lock:transactionid | 93.9% |
-| point lookup | CPU | 100% |
+| the report | CPU | 89.6% |
+| the report | IO:AioIoCompletion | 7.2% |
+| `UPDATE pgbench_branches` | Lock:transactionid | 91.3% |
+| `UPDATE pgbench_tellers` | Lock:transactionid | 79.5% |
+| point lookup | CPU | 92.9% |
 
 So the "locking problem" from view 1 belongs to two specific statements (with scale 10 there are only ten branch rows for four clients to
 fight over: coherency delay, more on that below), and the "CPU problem" belongs to the report.
 
-**View 4, what the kernel saw** (`pg_stat_kcache`): the report ran for 14.99 s in total, but used only 5.31 s of user and 0.34 s of system
-CPU. `pg_wait_sampling` reported 96.5% "CPU" for the same statement. Both are right. A sampler can only see that a backend is *not waiting
-on anything PostgreSQL instruments*; it cannot see whether the process is on the CPU or in the operating system's run queue waiting for one.
-Seven busy sessions and pgbench itself on one vCPU: about 9 of the report's 15 seconds were queueing for the CPU. Without `pg_stat_kcache`
-you would call that statement "CPU bound" and start optimising its arithmetic.
+**View 4, what the kernel saw** (`pg_stat_kcache`): the report ran for 14.96 s in total, but used only 4.71 s of user and 0.31 s of system
+CPU. `pg_wait_sampling` reported almost 90% "CPU" for the same statement. Both are right. A sampler can only see that a backend is *not
+waiting on anything PostgreSQL instruments*; it cannot see whether the process is on the CPU or in the operating system's run queue waiting
+for one. Seven busy backends on one core: about 10 of the report's 15 seconds were queueing for the CPU. Without `pg_stat_kcache` you would
+call that statement "CPU bound" and start optimising its arithmetic.
 
-Here is the full Method R loop on that profile. Prediction first, Amdahl's law style: the report is 69% of database time, so fixing it can
-save at most 69% of database time, and nothing for the branch updates. Then the remedy, `scripts/15_eliminate_calls.sh`: one index on
+One more trap in the same view: `pg_stat_kcache` shows 0 bytes of file system reads for the report, while `pg_stat_statements` shows 2.7 s
+of read time for it. Since PostgreSQL 18 the default `io_method = worker` hands reads to I/O worker processes, so the kernel charges them to
+the workers, not to the backend that asked. The read time is real; it is just not on that backend's bill. Every tool answers a slightly
+different question, and the profile is the one you assemble from all of them.
+
+Here is the full Method R loop on that profile. Prediction first, Amdahl's law style: the report is 71% of database time, so fixing it can
+save at most 71% of database time, and nothing for the branch updates. Then the remedy, `scripts/15_eliminate_calls.sh`: one index on
 `(bid, abalance desc)`. Measured with one client and nothing else running:
 
 | | mean ms | blocks per call |
 |---|---|---|
-| before | 88.83 | 16,600 |
-| after | 0.019 | 14 |
+| before | 69.54 | 16,626 |
+| after | 0.021 | 14 |
 
-Eliminating calls, where "calls" are buffer visits: 16,600 became 14, and the report is 4,600 times faster. Notice also the before-value: 88.8
-ms alone, 205.3 ms in the mixed workload. Same statement, same plan, same rows. The difference of 2.3× is load, which is the next section.
-And notice the price on the other side of the invoice, which the script prints: a 6.9 MB index that every future update of `abalance` has to
-maintain. Millsap's "match the scope of the solution to the scope of the problem" applies: if the report runs twice a day, a read replica
-or an analytical sidekick may be the cheaper remedy than an index on the OLTP primary.
+Eliminating calls, where "calls" are buffer visits: 16,626 became 14, and the report is more than 3,000 times faster. Notice also the
+before-value: 69.5 ms alone, 184.7 ms in the mixed workload. Same statement, same plan, same rows. The difference of 2.7× is load, which is
+the next section. And notice the price on the other side of the invoice, which the script prints: a 6.8 MB index that every future update
+of `abalance` has to maintain. Millsap's "match the scope of the solution to the scope of the problem" applies: if the report runs twice a
+day, a read replica or an analytical sidekick may be the cheaper remedy than an index on the OLTP primary.
 
 ### The profile has to add up
 
@@ -214,33 +222,47 @@ overlaps, no gaps. The percentile run above lets us check that for PostgreSQL:
 
 | | ms per transaction |
 |---|---|
-| client: mean transaction latency (pgbench) | 3.703 |
-| server: statement execution time (`pg_stat_statements`) | 0.370 |
-| **unaccounted for** | **3.333** |
+| client: mean transaction latency (pgbench) | 2.047 |
+| server: statement execution time (`pg_stat_statements`) | 0.191 |
+| **unaccounted for** | **1.856** |
 
-Ninety per cent of the experience is invisible to the most popular PostgreSQL performance extension. On this box most of it is CPU queueing
-(four sessions and the client on one vCPU), plus seven round trips per transaction (BEGIN, five statements, END) and the commit's WAL flush.
-On your system it will be network round trips, the connection pool, the ORM, TLS, the application's own work. Millsap had a whole chapter on
-"unaccounted-for time" in Oracle trace files. In PostgreSQL the gap is usually larger, because the server's statistics end where the statement
-ends. A server-side profile is a profile of the server. If the experience is the user's, measure at the client too.
+Ninety-one per cent of the experience is invisible to the most popular PostgreSQL performance extension. Guessing where it went would break
+axiom 2, so the script measures it: the same transaction with one client, then with `synchronous_commit = off`, then a bare `SELECT 1`:
+
+| where the 2.047 ms went | ms |
+|---|---|
+| statement execution (one client) | 0.105 |
+| 7 round trips (BEGIN, five statements, END), 0.100 ms each | 0.700 |
+| commit: the WAL flush (`synchronous_commit` on minus off) | 0.208 |
+| client and protocol overhead (the rest) | 0.166 |
+| **= one client, nobody else on the system** | **1.179** |
+| queueing: four clients on one core | 0.868 |
+| **= the experience measured above** | **2.047** |
+
+Now it adds up, and it reads like an invoice. The two biggest lines are round trips (on localhost, through Docker's network) and waiting
+for the CPU; the database's own work is the smallest line on the bill. On your system the round trips will cross a real network, and the
+rest will include the connection pool, the ORM, TLS and the application's own work. Millsap had a whole chapter on "unaccounted-for time"
+in Oracle trace files. In PostgreSQL the gap is usually larger, because the server's statistics end where the statement ends. A server-side
+profile is a profile of the server. If the experience is the user's, measure at the client too.
 
 ## The fastest call is no call: the client side
 
 The cheapest place to win performance is where most DBAs never look: the application. The classic is the ORM's N+1 pattern: load a list, then
 fetch each element with its own query. `scripts/40_roundtrips.sh` fetches the same 50 rows two ways, 50 single-row `SELECT`s in one
 transaction or one `SELECT ... WHERE aid BETWEEN $1 AND $1 + 49`, once directly on localhost and once through `tools/latency_proxy.py`, a
-fifty-line asyncio proxy that delays every packet a little in each direction. Configured with 0.5 ms each way, it costs about 2.5 ms per round
-trip in practice, roughly what a client in the next availability zone sees.
+fifty-line asyncio proxy that delays every packet a little in each direction. Configured with 0.5 ms each way, it costs about 2.7 ms per round
+trip in practice, a little more than a client in the next availability zone usually sees.
 
 | variant | client ms per transaction | server ms per transaction | round trips |
 |---|---|---|---|
-| N+1, localhost | 3.45 | 0.25 | 52 |
-| one query, localhost | 0.10 | 0.02 | 1 |
-| N+1, 2.5 ms round trip | **130.43** | 0.54 | 52 |
-| one query, 2.5 ms round trip | **2.57** | 0.03 | 1 |
+| N+1, localhost | 6.71 | 0.30 | 52 |
+| one query, localhost | 0.16 | 0.02 | 1 |
+| N+1, ~2.7 ms round trip | **141.54** | 0.64 | 52 |
+| one query, ~2.7 ms round trip | **2.69** | 0.03 | 1 |
 
-The database's work is under a millisecond in every variant. The user's wait differs by a factor of 50. No index, no `shared_buffers`, no
-bigger instance and no GPU changes the 130 ms, because the database is not where the time goes. Millsap's formula is `d = c · f(c)`: duration
+The database's work is under a millisecond in every variant. The user's wait differs by a factor of 50 through the proxy, and still by a
+factor of 40 on localhost, where each of the 52 round trips through Docker's network costs about 0.13 ms. No index, no `shared_buffers`, no bigger instance and no GPU changes the 141 ms,
+because the database is not where the time goes. Millsap's formula is `d = c · f(c)`: duration
 is call count times a latency that itself grows with the call count. With a network in between, *c* is round trips.
 
 The client-side checklist I give developers, in Millsap's order (eliminate calls first):
@@ -262,22 +284,24 @@ The client-side checklist I give developers, in Millsap's order (eliminate calls
 Even a perfectly efficient program gets slower when others use the same resources. Millsap names two reasons, and both are visible in PostgreSQL.
 
 **Queueing delay.** `scripts/30_queueing.sh` runs the cheapest query there is, one row by primary key, with 1, 2, 4, … 64 concurrent
-clients on the single vCPU:
+clients against the one-core server:
 
 | clients | tps | mean ms | p99 ms | clients / tps (ms) |
 |---|---|---|---|---|
-| 1 | 6,219 | 0.16 | 0.62 | 0.16 |
-| 2 | 11,941 | 0.16 | 0.33 | 0.17 |
-| 4 | 11,275 | 0.34 | 0.81 | 0.36 |
-| 8 | 12,209 | 0.57 | 1.32 | 0.66 |
-| 16 | 12,512 | 1.06 | 2.09 | 1.28 |
-| 32 | 11,102 | 2.35 | 3.57 | 2.88 |
-| 64 | 8,612 | 5.15 | 8.87 | 7.43 |
+| 1 | 6,895 | 0.14 | 0.36 | 0.15 |
+| 2 | 14,611 | 0.14 | 0.33 | 0.14 |
+| 4 | 15,972 | 0.25 | 0.87 | 0.25 |
+| 8 | 16,076 | 0.50 | 2.26 | 0.50 |
+| 16 | 15,544 | 1.02 | 3.94 | 1.03 |
+| 32 | 11,105 | 2.87 | 8.47 | 2.88 |
+| 64 | 10,220 | 6.20 | 19.88 | 6.26 |
 
-From two clients on, throughput is flat: the CPU is full. Every client after that adds nothing but waiting. Response time grows linearly with
-the clients, exactly as Little's law says (the last column, clients divided by throughput, tracks the measured mean). The query does not get
-slower, `pg_stat_statements` would show the same execution time at 1 and at 64 clients. The *experience* gets slower, because *R = S + Q*, and
-*Q* is everything above the first row.
+One client cannot fill the core: about 70% of each experience is the round trip (0.10 of 0.14 ms), during which the server sits idle, so a
+second client doubles the throughput for free. From about four clients on, throughput is flat: the core is full. Every client after that adds nothing but waiting.
+Response time grows linearly with the clients, exactly as Little's law says (the last column, clients divided by throughput, matches the
+measured mean). The query does not get slower; `pg_stat_statements` would show the same execution time at 1 and at 64 clients. The
+*experience* gets slower, because *R = S + Q*, and *Q* is everything above the first rows. Look at p99, too: the mean grows 43-fold from
+one client to 64, the 99th percentile 56-fold. Queueing hits the tail hardest, which is the part users remember.
 
 Millsap's practical rule is the **knee**: the utilization beyond which small load spikes cause large response time spikes. For M/M/m queueing
 systems it is about 50% for one CPU, 74% for 8, 81% for 16, 86% for 32 and 92% for 128. Real systems are not M/M/m, so treat these as starting
@@ -286,13 +310,13 @@ be past its knee, while a 64-vCPU one at 85% may be fine. And the knee is per re
 active backends, which is why a connection pooler capping active connections near the core count is a performance feature, not an
 administrative nuisance.
 
-**Coherency delay.** At 64 clients the throughput does not just stay flat, it *drops* from 12,500 to 8,600 tps. Work that serves nobody grows
-with the number of participants: context switches, lock manager and buffer-mapping coordination, cache lines bouncing between processes.
-Neil Gunther's Universal Scalability Law models exactly this retrograde curve. The profile in view 3 above showed the other face of it:
-`UPDATE pgbench_branches` spent 95% of its time in `Lock:transactionid`, waiting for other transactions to commit changes to the same ten rows.
-No amount of CPU helps there. Coherency delay is a design property (a hot row, a counter table, a global sequence of work), and it is the
-reason Millsap warns that a test on an unloaded system can never give a go/no-go for production. PostgreSQL 19 adds a `pg_stat_lock` view with
-per-lock-type statistics, which makes this kind of profile easier to get without a sampling extension.
+**Coherency delay.** Past 16 clients the throughput does not just stay flat, it *drops*, from about 16,000 to 10,200 tps at 64. Work that
+serves nobody grows with the number of participants: context switches, lock manager and buffer-mapping coordination, cache lines bouncing
+between processes. Neil Gunther's Universal Scalability Law models exactly this retrograde curve. The profile in view 3 above showed the other
+face of it: `UPDATE pgbench_branches` spent 91% of its time in `Lock:transactionid`, waiting for other transactions to commit changes to the
+same ten rows. No amount of CPU helps there. Coherency delay is a design property (a hot row, a counter table, a global sequence of work), and
+it is the reason Millsap warns that a test on an unloaded system can never give a go/no-go for production. PostgreSQL 19's new `pg_stat_lock`
+view, with per-lock-type statistics, makes this kind of profile easier to get without a sampling extension.
 
 ## The server side: tuning, in that order
 
@@ -312,10 +336,13 @@ Having said that the client side is often cheaper, the server side still matters
 
 The current releases help along that path. PostgreSQL 18 brought an asynchronous I/O subsystem (`io_method`, with `worker` as the default; you
 can see it as `IO:AioIoCompletion` in the dashboard view above) and makes `EXPLAIN ANALYZE` include buffer counts by default, so the call
-counts are there even for people who forget to ask. PostgreSQL 19, at release candidate stage as I write this with general availability
-planned for 19 November 2026, adds `pg_stat_lock`, parallel autovacuum workers, `REPACK [CONCURRENTLY]`, the `pg_plan_advice` extension to
-guide the planner without permanent hints, and switches JIT off by default (one of the more common sources of mysterious planning-time
-spikes in OLTP profiles). Read the release notes for your version; none of it replaces the profile.
+counts are there even for people who forget to ask. PostgreSQL 19, released on 19 November 2026 and used for every measurement in this post,
+adds more instruments to the same toolbox: `pg_stat_lock` for per-lock-type statistics, `pg_stat_autovacuum_scores` for how autovacuum
+prioritises tables, and an `IO` option for `EXPLAIN ANALYZE` (and `auto_explain`) that reports asynchronous I/O activity. It also brings
+parallel index vacuuming in autovacuum, `REPACK [CONCURRENTLY]` as the successor of `VACUUM FULL` and `CLUSTER`, the `pg_plan_advice`
+extension to stabilise or experiment with plan choices, and JIT switched off by default, because its cost estimates proved unreliable (a
+JIT compilation that costs more than the short OLTP query it was meant to speed up is a classic surprise line in a profile). Read the
+release notes for your version; none of it replaces the profile.
 
 ## AI workloads: performance gets a new dimension
 
@@ -330,25 +357,28 @@ probably is a dial you set. For vector search, the definition of a good experien
 
 `scripts/50_vector_seed.sh` loads 100,000 synthetic, clustered 384-dimensional embeddings (the size of a typical small sentence-embedding
 model), computes the exact top-10 for 50 queries, and builds an HNSW index with pgvector's defaults (`m = 16`, `ef_construction = 64`). Already
-the setup has two findings for capacity planning: the index (195 MB) is *larger* than the table (157 MB), and it took 32 seconds to build on one
-vCPU. HNSW search jumps around the graph at random, so if that index does not fit in memory, every hop is a disk read. Size for the index,
+the setup has two findings for capacity planning: the index (195 MB) is *larger* than the table (157 MB), and it took 28 seconds to build on
+one core. HNSW search jumps around the graph at random, so if that index does not fit in memory, every hop is a disk read. Size for the index,
 not for the table.
 
 `scripts/51_vector_recall.sh` then sweeps `hnsw.ef_search`, the size of the candidate list at query time (server-side timing, 50 queries each):
 
 | method | mean ms | p99 ms | recall@10 |
 |---|---|---|---|
-| exact (sequential scan) | 57.08 | 62.26 | 1.000 |
-| HNSW, `ef_search = 10` | 0.58 | 1.84 | 0.796 |
-| HNSW, `ef_search = 20` | 0.69 | 1.99 | 0.918 |
-| HNSW, `ef_search = 40` (default) | 0.84 | 2.37 | 0.968 |
-| HNSW, `ef_search = 80` | 1.00 | 2.64 | 0.974 |
-| HNSW, `ef_search = 320` | 1.46 | 3.86 | 0.994 |
+| exact (sequential scan) | 72.96 | 108.79 | 1.000 |
+| HNSW, `ef_search = 10` | 0.59 | 1.85 | 0.780 |
+| HNSW, `ef_search = 20` | 0.81 | 3.25 | 0.900 |
+| HNSW, `ef_search = 40` (default) | 0.87 | 2.47 | 0.948 |
+| HNSW, `ef_search = 80` | 1.04 | 2.65 | 0.958 |
+| HNSW, `ef_search = 320` | 1.40 | 4.09 | 0.978 |
 
-The index is 70 times faster than the exact search. And at the fastest setting, one in five "nearest neighbours" is not one. The requirement
-therefore has three parts, and Millsap's two-tier specification grows a third: *"95% of searches under 2 ms, 99% under 5 ms, with recall@10
-of at least 0.95, measured on our embeddings and our queries."* Where the dial sits is a business decision (what does a wrong document in the
-LLM's context cost you?), not a tuning default.
+The index is more than 80 times faster than the exact search. And at the fastest setting, more than one in five "nearest neighbours" is not
+one. The requirement therefore has three parts, and Millsap's two-tier specification grows a third: *"95% of searches under 2 ms, 99% under
+5 ms, with recall@10 of at least 0.95, measured on our embeddings and our queries."* Look what that does to the table: the default setting
+misses the requirement by a hair (0.948), `ef_search = 80` meets it at 1 ms. Nobody would have noticed without the recall column. Where the
+dial sits is a business decision (what does a wrong document in the LLM's context cost you?), not a tuning default. (HNSW builds are not
+deterministic, by the way: an earlier build of the same data gave 0.968 at the default. One more reason to measure recall per index, not
+once per project.)
 
 ### The WHERE clause is where it gets interesting
 
@@ -358,22 +388,32 @@ adds `WHERE category = 7`, which matches 1% of the rows:
 
 | variant | mean ms | p99 ms | recall@10 | rows returned |
 |---|---|---|---|---|
-| HNSW, default (post-filter) | 1.12 | 3.33 | 0.026 | **0.3** |
-| HNSW, `iterative_scan = relaxed_order` | 6.89 | 14.24 | 0.942 | 10 |
-| HNSW, `iterative_scan = strict_order` | 8.44 | 34.25 | 0.832 | 10 |
-| B-tree on `category`, exact distance | 1.07 | 3.36 | 1.000 | 10 |
+| HNSW, `iterative_scan = off` (the default before pgvector 1.0) | 1.02 | 3.84 | 0.026 | **0.3** |
+| HNSW, `iterative_scan = strict_order` (the default since 1.0) | 6.94 | 19.49 | 0.810 | 10 |
+| HNSW, `iterative_scan = relaxed_order` | 6.62 | 16.49 | 0.928 | 10 |
+| HNSW, `strict_order`, scan budget lowered to 1,000 tuples | 3.04 | 6.27 | 0.686 | **9.4** |
+| B-tree on `category`, exact distance | 1.09 | 3.36 | 1.000 | 10 |
 
 Read the first row twice. The query asked for 10 rows and got 0.3 on average, with no error and no warning. The index handed over about 40
 candidates (`ef_search`), of which 1% survived the filter. The latency dashboard is green. The RAG pipeline receives almost no context, and the
 LLM confidently answers from nothing. That is a performance problem in Millsap's sense, because it is a bad experience, and no monitoring
-of response times will ever show it.
+of response times will ever show it. Through pgvector 0.8.x it was also what every installation did by default, and many still run 0.8.
 
-pgvector 0.8 added iterative index scans for exactly this case: the scan keeps walking the graph until enough rows pass the filter (bounded by
-`hnsw.max_scan_tuples`). It works, at six to eight times the latency. And the last row is the punchline I like best: for a selective filter, the
-plain B-tree on the filter column plus an exact distance sort over the 1,000 matching rows is as fast as the broken default and exactly
-right. The newest index type is not automatically the right one. The profile tells you which one is, and the planner's choice between them
-depends on statistics you should check with `EXPLAIN` instead of trusting. Partial HNSW indexes per filter value or partitioning by tenant are
-further options when the filter values are few and stable.
+pgvector 0.8 added iterative index scans for exactly this case: the scan keeps walking the graph until enough rows pass the filter. pgvector
+1.0, released on 8 December 2026, switched them on by default (`strict_order`), and if you upgrade, the first row is gone. Three things are not:
+
+- **The price.** Ten rows instead of 0.3 cost about seven times the latency, and `strict_order`, which keeps the results in exact distance
+  order, still finds only 81% of the true neighbours; `relaxed_order` finds 93% at the same speed.
+- **The cliff.** The walk stops at `hnsw.max_scan_tuples` (20,000 tuples by default). The fourth row lowers that budget to 1,000 to show what
+  happens when a filter is too selective for it: fewer rows again, and again without an error. The new default moved the cliff; it did not
+  remove it. Count the rows you get back, on your version, with your real filters.
+- **The punchline.** The plain B-tree on the filter column plus an exact distance sort over the 1,000 matching rows is as fast as the old
+  broken default, six times faster than the new one, and exactly right. The newest index type is not automatically the right one. The
+  profile tells you which one is, and the planner's choice between them depends on statistics you should check with `EXPLAIN` instead of
+  trusting. Partial HNSW indexes per filter value or list partitioning by tenant are further options when the filter values are few and stable.
+
+If you upgrade to pgvector 1.0, read its upgrade notes: the same change can slow down queries that filter on the distance itself
+(`WHERE embedding <-> $1 < 0.5`), and the documented fix is a materialized CTE.
 
 ### Memory is the capacity that matters
 
@@ -382,19 +422,22 @@ dimension) and binary quantization (1 bit per dimension, with the real vectors u
 
 | index | size | recall@10 at `ef_search = 40` |
 |---|---|---|
-| `vector` (float4) | 195 MB | 0.968 |
-| `halfvec` (float2) | 112 MB | 0.980 |
-| `bit` + re-rank of 40 candidates | 33 MB | 0.270 |
+| `vector` (float4) | 195 MB | 0.948 |
+| `halfvec` (float2) | 112 MB | 0.958 |
+| `bit` + re-rank of 40 candidates | 33 MB | 0.278 |
 
 Half precision nearly halves the part that must stay in memory at no measurable recall cost on this data. Binary quantization shrinks it to a
-sixth and, with too few candidates, gives you a fast random number generator. With more candidates (and `ef_search` raised to match, otherwise
-the index stops at `ef_search` rows) it recovers: 0.75 with 200 candidates at about 1.6 ms per query, 0.996 with 1,000 candidates at about 8 ms.
-Synthetic data is unkind to binary quantization; real embeddings usually do better. That is exactly why you measure it on yours.
+sixth and, with too few candidates, gives you a fast random number generator. With more candidates it recovers: 0.75 with 200 candidates at
+about 2.4 ms per query, 0.996 with 1,000 candidates at about 11 ms. (Before pgvector 1.0, or with `iterative_scan = off`, the index hands
+over at most `ef_search` candidates, so a `LIMIT 1000` inside the re-rank silently gets 40 unless you raise `ef_search` too; on 1.0 defaults
+it gets all 1,000.) Synthetic data is unkind to binary quantization; real embeddings usually do better. That is exactly why you measure it on
+yours.
 
 ### Where the time of an AI request goes
 
 Now apply the profile to a whole RAG request, from the user's question to the answer on the screen. The following is an *illustration*, not a
-measurement, but the shape is what I see in real traces:
+measurement: plausible shares for an endpoint that calls a hosted embedding model and a hosted LLM. Put the numbers of your own trace in its
+place.
 
 | step | typical share of response time |
 |---|---|
@@ -403,7 +446,7 @@ measurement, but the shape is what I see in real traces:
 | fetch the chunks, re-rank | 2 – 10% |
 | LLM generation | 80 – 95% |
 
-Amdahl's law, Millsap's favourite: improvement is proportional to how much the experience uses the thing you improve. Making the vector search
+Amdahl's law, as Millsap puts it: improvement is proportional to how much the experience uses the thing you improve. Making the vector search
 twice as fast saves 0.5 to 1.5% of this user's wait. Migrating to a dedicated vector database to make it ten times faster saves at most 3%,
 and adds a second system, a synchronisation pipeline and a consistency problem between the embeddings and the rows they describe. For many
 RAG systems the database is not the bottleneck, and the honest recommendation is to keep the vectors next to the data in PostgreSQL and spend
@@ -482,27 +525,31 @@ and by how much?* If the answer is a peak TFLOPS number, you were handed a surro
 breakdown and no view of time outside the server. Combine it with wait sampling and client-side timing.
 
 **Do the extensions slow PostgreSQL down?** Measurably, slightly. Millsap quotes Tom Kyte's answer about Oracle's instrumentation: its
-overhead is "negative ten percent or less", because what the vendor learned from it made the product faster. The same is true for your own
-system: the cost of instrumentation is a few percent; the cost of guessing is the project.
+overhead is "negative ten percent or less", because what the vendor learned from it made the product faster. For your own system the cost is
+something you can measure in ten minutes (the same pgbench run with and without the libraries in `shared_preload_libraries`, and
+`pg_test_timing` for the clock), while the cost of guessing is the project.
 
 **When should I move vectors out of PostgreSQL?** When the profile of the experiences you care about shows the vector search as a large line
 that PostgreSQL cannot shorten: index memory you cannot afford, filtered queries you cannot make both fast and correct, or ingest rates the
-index maintenance cannot follow. Tens of millions of vectors are fine on a well-sized PostgreSQL; the threshold is a measurement, not a number
-from a blog post. Including this one.
+index maintenance cannot follow. Whether that happens at ten million vectors or at a few hundred million depends on memory, dimensions,
+filters and write rate; the threshold is a measurement, not a number from a blog post. Including this one.
 
 **Is HNSW always better than IVFFlat?** It has better recall per millisecond for most workloads and copes with changing data, at the price of
-slower builds and more memory. IVFFlat builds fast and is small, but needs data before you build it and degrades as the data drifts. And, as
+slower builds and more memory. IVFFlat builds fast and is small, but needs data before you build it and degrades as the data drifts (pgvector
+1.0 also changed its default to probe `sqrt(lists)` lists instead of one, so recall goes up and latency with it after an upgrade). And, as
 the filter demo shows, sometimes the B-tree wins.
 
 ## The two-minute version
 
 - Performance is an attribute of an experience, not of a system. Name the task, measure its response time, state the goal as percentiles.
 - A profile is an invoice: call count times latency per line, adding up to the response time. Fix the top line, predict the gain before you
-  fix it, and check that the profile actually adds up; in the demo 90% of a transaction was invisible to the server.
-- The fastest call is no call: an index turned 16,600 buffer visits into 14, one set-based query turned 130 ms into 2.6 ms.
+  fix it, and check that the profile actually adds up; in the demo 91% of a transaction was invisible to the server, and measuring the
+  gap showed it was round trips and CPU queueing.
+- The fastest call is no call: an index turned 16,626 buffer visits into 14, one set-based query turned 141 ms into 2.7 ms.
 - Load adds queueing and coherency delay; size against the knee and a percentile, and cap active connections near the cores.
-- For vector search, recall is part of performance: a filtered HNSW query can return 0.3 of 10 rows without an error. Measure recall, rows,
-  and memory, not only milliseconds.
+- For vector search, recall is part of performance: a filtered HNSW query returned 0.3 of 10 rows without an error on pgvector's pre-1.0
+  defaults. pgvector 1.0 fixes the default at seven times the latency and within a scan budget; a plain B-tree was faster and exact.
+  Measure recall, rows and memory, not only milliseconds.
 - GPUs, vector databases and bigger instances are all "upgrade the hardware": the last step of Method R, after the profile says so.
 
 ## References
@@ -516,6 +563,8 @@ the filter demo shows, sometimes the B-tree wins.
   [slides](https://www.postgresql.eu/events/pgdayparis2024/sessions/session/5067/slides/482/20240314_dkrautschick_PGdayParis_SustainableDatabasePerformanceProfilingInPostgreSQL.pdf).
 - Mageirakos, André, Kabić, Wu, Chronis, Alonso, *To GPU or Not to GPU: Vector Search in Relational Engines*, arXiv:2605.15957, May 2026.
 - Neil J. Gunther, *Guerrilla Capacity Planning* (Universal Scalability Law).
+- PostgreSQL Global Development Group, [*PostgreSQL 19 Released!*](https://postgresql.org/about/news/postgresql-19-released-3449), 19 November 2026.
+- pgvector [1.0.0 changelog and upgrade notes](https://github.com/pgvector/pgvector/blob/v1.0.0/CHANGELOG.md), 8 December 2026.
 - Tools: [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html),
   [auto_explain](https://www.postgresql.org/docs/current/auto-explain.html),
   [pg_wait_sampling](https://github.com/postgrespro/pg_wait_sampling), [pg_stat_kcache](https://github.com/powa-team/pg_stat_kcache),
