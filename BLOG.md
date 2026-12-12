@@ -40,8 +40,7 @@ experience. **Throughput** is how many experiences complete per unit of time. An
 tenant and slow for the one with forty million rows. What you *can* answer is "how long did *this* experience take, and why?"
 
 That is not pedantry. It decides what you measure. If performance belongs to the experience, then CPU utilization, buffer hit ratio and IOPS
-are not performance. They are *surrogate measures*: easy to collect, sometimes correlated with what the user feels, and, as Millsap puts it
-with admirable bluntness, they suck. Not because they are always wrong. Because they are *sometimes* right, which makes you trust them right
+are not performance. They are *surrogate measures*: easy to collect and sometimes correlated with what the user feels. Millsap's verdict in the paper fits in three words: "Surrogate measures suck." Not because they are always wrong. Because they are *sometimes* right, which makes you trust them right
 up to the moment they betray you.
 
 The vocabulary for the rest of this post, in one table:
@@ -78,7 +77,7 @@ One transaction in a hundred takes almost three times the average. One in a thou
 and the maximum moves a lot more than the mean does (another run on the same stack ended at 31 ms, mean 1.87 ms), because the tail is
 where the `CHECKPOINT` halfway through, the autovacuum and the neighbour on the same core show up.
 
-Now the uncomfortable part: `pg_stat_statements`, the extension every PostgreSQL monitoring tool is built on, stores `mean_exec_time`,
+Now the uncomfortable part: `pg_stat_statements`, the extension that pg_profile, pgwatch and PoWA build on, stores `mean_exec_time`,
 `stddev_exec_time`, `min_exec_time` and `max_exec_time`. No percentiles, and a standard deviation does not help much for distributions with a
 long tail on one side. If you want percentiles, you need per-experience data: a client-side histogram, `pgbench -l`, the application's own
 metrics, or a sampled log (`log_min_duration_sample`, `log_transaction_sample_rate`).
@@ -226,7 +225,7 @@ overlaps, no gaps. The percentile run above lets us check that for PostgreSQL:
 | server: statement execution time (`pg_stat_statements`) | 0.191 |
 | **unaccounted for** | **1.856** |
 
-Ninety-one per cent of the experience is invisible to the most popular PostgreSQL performance extension. Guessing where it went would break
+Ninety-one per cent of the experience is invisible to `pg_stat_statements`. Guessing where it went would break
 axiom 2, so the script measures it: the same transaction with one client, then with `synchronous_commit = off`, then a bare `SELECT 1`:
 
 | where the 2.047 ms went | ms |
@@ -242,16 +241,15 @@ axiom 2, so the script measures it: the same transaction with one client, then w
 Now it adds up, and it reads like an invoice. The two biggest lines are round trips (on localhost, through Docker's network) and waiting
 for the CPU; the database's own work is the smallest line on the bill. On your system the round trips will cross a real network, and the
 rest will include the connection pool, the ORM, TLS and the application's own work. Millsap had a whole chapter on "unaccounted-for time"
-in Oracle trace files. In PostgreSQL the gap is usually larger, because the server's statistics end where the statement ends. A server-side
+in Oracle trace files. In PostgreSQL the server's statistics end where the statement ends, so everything outside it is missing by design. A server-side
 profile is a profile of the server. If the experience is the user's, measure at the client too.
 
 ## The fastest call is no call: the client side
 
-The cheapest place to win performance is where most DBAs never look: the application. The classic is the ORM's N+1 pattern: load a list, then
+The cheapest place to win performance is the one a database profile cannot see: the application. The classic is the ORM's N+1 pattern: load a list, then
 fetch each element with its own query. `scripts/40_roundtrips.sh` fetches the same 50 rows two ways, 50 single-row `SELECT`s in one
 transaction or one `SELECT ... WHERE aid BETWEEN $1 AND $1 + 49`, once directly on localhost and once through `tools/latency_proxy.py`, a
-fifty-line asyncio proxy that delays every packet a little in each direction. Configured with 0.5 ms each way, it costs about 2.7 ms per round
-trip in practice, a little more than a client in the next availability zone usually sees.
+fifty-line asyncio proxy that delays every packet a little in each direction. Configured with 0.5 ms each way, it costs about 2.7 ms per round trip in practice.
 
 | variant | client ms per transaction | server ms per transaction | round trips |
 |---|---|---|---|
@@ -265,7 +263,7 @@ factor of 40 on localhost, where each of the 52 round trips through Docker's net
 because the database is not where the time goes. Millsap's formula is `d = c · f(c)`: duration
 is call count times a latency that itself grows with the call count. With a network in between, *c* is round trips.
 
-The client-side checklist I give developers, in Millsap's order (eliminate calls first):
+The client-side checklist I give builders, in Millsap's order (eliminate calls first):
 
 - **Fetch sets, not rows.** `WHERE id = ANY($1)`, joins, `JOIN LATERAL`, `COPY` for bulk loads, multi-row `INSERT`s, batching in the driver
   (pipeline mode in libpq and many drivers).
@@ -414,6 +412,8 @@ pgvector 0.8 added iterative index scans for exactly this case: the scan keeps w
 If you upgrade to pgvector 1.0, read its upgrade notes: the same change can slow down queries that filter on the distance itself
 (`WHERE embedding <-> $1 < 0.5`), and the documented fix is a materialized CTE.
 
+**On Aiven for PostgreSQL:** at the time of writing, the [Aiven extension list](https://aiven.io/docs/products/postgresql/reference/list-of-extensions-for-each-version) shows pgvector 0.8.7 for PostgreSQL 16 to 19. Iterative scans are therefore off by default, and an unchanged filtered query gets the first row of the table above. Switch them on for your session with `SET hnsw.iterative_scan = strict_order` (the 1.0 default) or `relaxed_order`, or for a single query with `SET LOCAL` inside its transaction; both modes exist since pgvector 0.8. `pg_stat_statements` is available on Aiven too, so the per-statement invoice from this post works there as well.
+
 ### Memory is the capacity that matters
 
 `scripts/53_vector_footprint.sh` builds two more indexes on the same column, as expression indexes: half precision (`halfvec`, 2 bytes per
@@ -429,8 +429,7 @@ Half precision nearly halves the part that must stay in memory at no measurable 
 sixth and, with too few candidates, gives you a fast random number generator. With more candidates it recovers: 0.75 with 200 candidates at
 about 2.4 ms per query, 0.996 with 1,000 candidates at about 11 ms. (Before pgvector 1.0, or with `iterative_scan = off`, the index hands
 over at most `ef_search` candidates, so a `LIMIT 1000` inside the re-rank silently gets 40 unless you raise `ef_search` too; on 1.0 defaults
-it gets all 1,000.) Synthetic data is unkind to binary quantization; real embeddings usually do better. That is exactly why you measure it on
-yours.
+it gets all 1,000.) Synthetic data is a hard case for binary quantization, and your embeddings will behave differently. That is exactly why you measure it on yours.
 
 ### Where the time of an AI request goes
 
@@ -447,8 +446,7 @@ place.
 
 Amdahl's law, as Millsap puts it: improvement is proportional to how much the experience uses the thing you improve. Making the vector search
 twice as fast saves 0.5 to 1.5% of this user's wait. Migrating to a dedicated vector database to make it ten times faster saves at most 3%,
-and adds a second system, a synchronisation pipeline and a consistency problem between the embeddings and the rows they describe. For many
-RAG systems the database is not the bottleneck, and the honest recommendation is to keep the vectors next to the data in PostgreSQL and spend
+and adds a second system, a synchronisation pipeline and a consistency problem between the embeddings and the rows they describe. If your trace looks like this illustration, the database is not the bottleneck, and the honest recommendation is to keep the vectors next to the data in PostgreSQL and spend
 the effort on the LLM side (streaming, caching, smaller models for easier questions).
 
 There are two exceptions, and both are old friends from this post:
@@ -476,7 +474,7 @@ NVLink. Their findings read like a Method R case study:
   index to the GPU took over 95% of the query time on most queries. Even with NVLink, running the vector search on the GPU did not pay off
   unless the index already lived in GPU memory.
 - **The relational part gains more than the vector part.** In their analytical queries the joins, filters and aggregations around the vector
-  search were often far more expensive than the search itself, and they were also what the GPU accelerated most. Profile first, and the
+  search were often far more expensive than the search itself, and they were also what the GPU sped up most. Profile first, and the
   "obvious" GPU candidate turns out to be the smaller line.
 - **Fix the call count, not the bandwidth.** Their improvement was structural: separate the small graph or centroids from the large
   embeddings, move only the small part, and let the GPU fetch just the embeddings it needs. That is eliminating calls, again.
@@ -489,7 +487,7 @@ Two more Millsap lenses on GPUs:
 - **Parallelism only helps with spare capacity.** Millsap's warning about parallel query applies to any accelerator: it shortens one
   experience by using more resources at once; on a busy system it is just a faster way to add load.
 
-So my expectation for the next years, as an opinion and not a forecast: GPUs will show up next to PostgreSQL first where the work is bulk and
+My expectation for the next years, and it is one: GPUs will show up next to PostgreSQL first where the work is bulk and
 batchable (embedding generation, index builds, large analytical scans), and in the query path only where the profile shows the data already
 sits where the GPU is. The question to ask a vendor is the same as for any other upgrade: *which line of my profile does this make shorter,
 and by how much?* If the answer is a peak TFLOPS number, you were handed a surrogate measure.
@@ -518,7 +516,7 @@ and by how much?* If the answer is a peak TFLOPS number, you were handed a surro
   what you are willing to pay for the difference. "The system is slow" and "CPU must stay below 80%" are not problem statements.
 - Ask for the profile before the purchase order. Hardware, a new database product and a GPU are all "upgrade the hardware" in Method R: the
   last step, after the calls are necessary and running at hardware speed.
-- For AI: the database is usually a small line on the invoice of a RAG request. Keeping vectors next to the data in PostgreSQL is often the
+- For AI: in the illustration above the database is a few percent of a RAG request; check that against your own trace before you buy anything. Keeping vectors next to the data in PostgreSQL is often the
   cheaper architecture; a dedicated vector store or a GPU has to win a measured share of *your* response time to be worth a second system.
 
 ## Questions I keep getting
@@ -566,6 +564,7 @@ the filter demo shows, sometimes the B-tree wins.
 - Mageirakos, André, Kabić, Wu, Chronis, Alonso, *To GPU or Not to GPU: Vector Search in Relational Engines*, arXiv:2605.15957, May 2026.
 - Neil J. Gunther, *Guerrilla Capacity Planning* (Universal Scalability Law).
 - PostgreSQL Global Development Group, [*PostgreSQL 19 Released!*](https://postgresql.org/about/news/postgresql-19-released-3449), 19 November 2026.
+- Aiven, [Extension versions per PostgreSQL release](https://aiven.io/docs/products/postgresql/reference/list-of-extensions-for-each-version), Aiven for PostgreSQL documentation.
 - pgvector [1.0.0 changelog and upgrade notes](https://github.com/pgvector/pgvector/blob/v1.0.0/CHANGELOG.md), 8 December 2026.
 - Tools: [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html),
   [auto_explain](https://www.postgresql.org/docs/current/auto-explain.html),
