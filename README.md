@@ -2,7 +2,7 @@
 
 [![lab](https://github.com/dkrautschick/pg_performance/actions/workflows/lab.yml/badge.svg)](https://github.com/dkrautschick/pg_performance/actions/workflows/lab.yml)
 
-Companion repository for the blog post in [`BLOG.md`](BLOG.md) (five bullets in [`BLOG_TLDR.md`](BLOG_TLDR.md)), and the foundation for a talk
+Companion repository for the blog post in [`BLOG.md`](BLOG.md) (CMS-ready version in [`BLOG.web.md`](BLOG.web.md), five bullets in [`BLOG_TLDR.md`](BLOG_TLDR.md)), and the foundation for a talk
 of the same name. It retells Cary Millsap's *Thinking Clearly about Performance* for PostgreSQL in 2026, server side, client side, and for
 vector and AI workloads, and every claim in the post that has a number in it has a script here that produces the number.
 
@@ -145,7 +145,7 @@ tools/     gen_vectors.py (clustered embeddings in COPY format), latency_proxy.p
 docker/    Dockerfile (PostgreSQL 19 + pgvector 1.0 + pg_wait_sampling + pg_stat_kcache), compose.yml, perf.conf
 docs/      observability.md: every setting in perf.conf, what it buys and what it costs
 .github/   lab.yml: builds the stack and runs every demo, weekly and on every push
-BLOG.md    the blog post; BLOG_TLDR.md its five bullets
+BLOG.md    the blog post; BLOG.web.md the same text for the CMS (one line per paragraph, no code in headings); BLOG_TLDR.md its five bullets
 ```
 
 ## Notes and gotchas

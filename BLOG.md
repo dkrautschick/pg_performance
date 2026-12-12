@@ -85,9 +85,9 @@ metrics, or a sampled log (`log_min_duration_sample`, `log_transaction_sample_ra
 
 A requirement worth writing down therefore looks like Millsap's two-tier specification:
 
-> "The transaction completes in under 5 ms in 90% of executions and under 9 ms in 99% of executions."
+> "The transaction completes in under 3 ms in 90% of executions and under 6 ms in 99% of executions."
 
-"Average under 4 ms" lets the worst hundredth of your users go hang. "CPU under 80%" is not a requirement at all, it is a wish about a surrogate.
+"Average under 2.5 ms" lets the worst hundredth of your users go hang. "CPU under 80%" is not a requirement at all, it is a wish about a surrogate.
 
 ## The invoice: Method R in PostgreSQL
 
@@ -373,9 +373,8 @@ not for the table.
 | HNSW, `ef_search = 320` | 1.40 | 4.09 | 0.978 |
 
 The index is more than 80 times faster than the exact search. And at the fastest setting, more than one in five "nearest neighbours" is not
-one. The requirement therefore has three parts, and Millsap's two-tier specification grows a third: *"95% of searches under 2 ms, 99% under
-5 ms, with recall@10 of at least 0.95, measured on our embeddings and our queries."* Look what that does to the table: the default setting
-misses the requirement by a hair (0.948), `ef_search = 80` meets it at 1 ms. Nobody would have noticed without the recall column. Where the
+one. The requirement therefore has three parts, and Millsap's two-tier specification grows a third: *"Half of all searches under 1 ms, 99% under 5 ms, with recall@10 of at least 0.95, measured on our embeddings and our queries."* Look what that does to the table: the default setting
+misses the requirement by a hair (0.948), `ef_search = 80` meets it (median 0.89 ms, p99 2.65 ms, recall 0.958). Nobody would have noticed without the recall column. Where the
 dial sits is a business decision (what does a wrong document in the LLM's context cost you?), not a tuning default. (HNSW builds are not
 deterministic, by the way: an earlier build of the same data gave 0.968 at the default. One more reason to measure recall per index, not
 once per project.)
@@ -397,7 +396,7 @@ adds `WHERE category = 7`, which matches 1% of the rows:
 Read the first row twice. The query asked for 10 rows and got 0.3 on average, with no error and no warning. The index handed over about 40
 candidates (`ef_search`), of which 1% survived the filter. The latency dashboard is green. The RAG pipeline receives almost no context, and the
 LLM confidently answers from nothing. That is a performance problem in Millsap's sense, because it is a bad experience, and no monitoring
-of response times will ever show it. Through pgvector 0.8.x it was also what every installation did by default, and many still run 0.8.
+of response times will ever show it. Through pgvector 0.8.x it was also what every installation did by default, and it still is on every installation that has not upgraded.
 
 pgvector 0.8 added iterative index scans for exactly this case: the scan keeps walking the graph until enough rows pass the filter. pgvector
 1.0, released on 8 December 2026, switched them on by default (`strict_order`), and if you upgrade, the first row is gone. Three things are not:
@@ -497,7 +496,8 @@ and by how much?* If the answer is a peak TFLOPS number, you were handed a surro
 
 ## For the three people in the room
 
-**For the DBA.**
+### For the DBA
+
 - Install the toolbox before you need it: `pg_stat_statements`, `pg_wait_sampling`, `pg_stat_kcache`, `auto_explain`, sensible logging,
   `track_io_timing = on` (check the cost with `pg_test_timing`; on modern hardware it is tens of nanoseconds), and snapshots in a repository
   (`pg_profile`, pgwatch, your platform's tooling).
@@ -505,13 +505,15 @@ and by how much?* If the answer is a peak TFLOPS number, you were handed a surro
   missing time is outside the database, and that is a finding too.
 - Size against the knee and a percentile, not against an average utilization.
 
-**For the developer.**
+### For the developer
+
 - You own the call count. Count the statements per request, fetch sets, keep connections and transactions short, tag your queries.
 - Performance is a feature (Millsap: it has to be designed, built, tested and supported). An application that is easy to measure in
   production is one that is easy to fix in production.
 - For vector search: measure recall with your embeddings, test with your real filters, and look at the number of rows you got back.
 
-**For the decision maker.**
+### For the decision maker
+
 - Ask for a problem statement in Millsap's two parts: the current state and the goal state, as response time percentiles of named tasks, plus
   what you are willing to pay for the difference. "The system is slow" and "CPU must stay below 80%" are not problem statements.
 - Ask for the profile before the purchase order. Hardware, a new database product and a GPU are all "upgrade the hardware" in Method R: the
