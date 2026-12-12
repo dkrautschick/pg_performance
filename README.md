@@ -30,8 +30,8 @@ needs, runs a workload with `pgbench` or SQL, and prints the profile, not a sing
   `postgresql-19`, not with `postgresql-client-19`). Put them first in your `PATH`, e.g. `export PATH=/usr/lib/postgresql/19/bin:$PATH`.
 - `python3` with `numpy` for the vector generator (`tools/gen_vectors.py`); the latency proxy (`tools/latency_proxy.py`) needs only the standard library
 - A PostgreSQL server with `pg_stat_statements`, `pg_wait_sampling`, `pg_stat_kcache` and `auto_explain` in `shared_preload_libraries`, and
-  pgvector. The Docker stack below has all of it (PostgreSQL 19, pgvector 1.0); on Debian/Ubuntu with the PGDG repository it is
-  `apt install postgresql-19 postgresql-19-pgvector postgresql-19-pg-wait-sampling postgresql-19-pg-stat-kcache` plus `docker/perf.conf`.
+  pgvector. The Docker stack below has all of it (PostgreSQL 19, pgvector 1.0); for a plain Linux VM without Docker, see
+  [Without Docker](#without-docker-a-plain-linux-vm).
   PostgreSQL 18 and pgvector 0.8 work too (the post's November draft was measured there); without `pg_wait_sampling` and `pg_stat_kcache`
   the scripts skip those views and tell you so.
 
@@ -64,6 +64,49 @@ The Docker stack pins the server to one CPU core (`PG_CPUSET=0` in `.env`); the 
 queueing visible and the numbers comparable between a laptop and a 64-core workstation. Set `PG_CPUSET=0-3` to give it four cores.
 Raw outputs (pgbench logs, per-transaction latencies) land in `out/`. All knobs are environment variables with defaults in `.env.example`.
 
+### Without Docker: a plain Linux VM
+
+The scripts only need a PostgreSQL server they can reach with `psql`; Docker is just the quickest way to get one with all the extensions.
+On Debian or Ubuntu, PostgreSQL 19 and every extension come from the [PostgreSQL apt repository (PGDG)](https://wiki.postgresql.org/wiki/Apt):
+
+```bash
+# 1. PGDG repository
+sudo apt install -y curl ca-certificates
+sudo install -d /usr/share/postgresql-common/pgdg
+sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+. /etc/os-release
+echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $VERSION_CODENAME-pgdg main" |
+  sudo tee /etc/apt/sources.list.d/pgdg.list
+sudo apt update
+
+# 2. server, extensions, and numpy for the vector generator
+sudo apt install -y postgresql-19 postgresql-19-pgvector postgresql-19-pg-wait-sampling postgresql-19-pg-stat-kcache python3-numpy
+
+# 3. the repository's settings (preload libraries, timing, logging), then restart
+sed '/^listen_addresses/d' docker/perf.conf | sudo tee /etc/postgresql/19/main/conf.d/perf.conf
+sudo systemctl restart postgresql
+
+# 4. password and database as in .env
+sudo -u postgres psql -c "alter user postgres password 'perf'" -c "create database perfdb"
+
+# 5. run
+cp .env.example .env
+export PATH=/usr/lib/postgresql/19/bin:$PATH
+scripts/run_all.sh
+```
+
+Three things that differ from the Docker stack:
+
+- **Port.** If another PostgreSQL version is already installed, the new cluster gets the next free port (5433, 5434, ...). Check with
+  `pg_lsclusters` and set `PG_PORT` in `.env`.
+- **Client tools.** In version 19, `pgbench` and `pg_test_timing` are in the server package `postgresql-19`, under
+  `/usr/lib/postgresql/19/bin`. Put that directory first in your `PATH`, otherwise an older `pgbench` from another version may run.
+- **No CPU pinning.** The Docker stack restricts the server to one core; on a VM the server uses all of them, and the clients compete with
+  it for the same CPUs. The demos still work, but queueing appears later and the numbers will not match the post. A 1–2 vCPU VM comes closest.
+
+On RHEL-family systems the packages come from the [PostgreSQL Yum repository](https://yum.postgresql.org/) (`postgresql19-server`,
+`pgvector_19`, ...); that route is not tested here.
+
 ## The numbers in the post
 
 Measured with the defaults on the Docker stack: PostgreSQL 19.0, pgvector 1.0.0, pg_wait_sampling 1.1.11, pg_stat_kcache 2.3.2,
@@ -85,7 +128,8 @@ Measured with the defaults on the Docker stack: PostgreSQL 19.0, pgvector 1.0.0,
 
 Every script was run end to end against the Docker stack in this repository (PostgreSQL 19.0, pgvector 1.0.0) with version 19 clients,
 once with the defaults (the numbers above) and once from an empty database through `run_all.sh` in reduced mode followed by `99_cleanup.sh`;
-`shellcheck` is clean. The [`lab` workflow](.github/workflows/lab.yml) repeats the reduced run on every push and every Monday and fails if
+`shellcheck` is clean. The same reduced run also passed without Docker, on Ubuntu 24.04 with PostgreSQL 19.0 and pgvector 1.0.0 from
+PGDG, installed as in [Without Docker](#without-docker-a-plain-linux-vm). The [`lab` workflow](.github/workflows/lab.yml) repeats the reduced run on every push and every Monday and fails if
 the findings the post relies on stop showing up, for example when pgvector changes a default again (1.0 did; see below).
 
 The vector data is synthetic (Gaussian clusters, normalised): good for showing mechanics, unkind to binary quantization, and no substitute for
