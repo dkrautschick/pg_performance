@@ -2,6 +2,7 @@
 -- (hnsw.ef_search, hnsw.iterative_scan, ...) and return latency percentiles and recall@k
 -- against item_truth (unfiltered) or against an exact filtered answer computed on the fly.
 -- Timing is server-side (clock_timestamp around each query), so no round trips are included.
+set client_min_messages = warning;
 drop function if exists vec_bench(int, int);
 drop function if exists vec_bench(int, int, boolean);
 create or replace function vec_bench(k int default 10, filter_category int default null, exact boolean default false)

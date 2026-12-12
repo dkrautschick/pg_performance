@@ -48,6 +48,33 @@ printf '  %-52s %8s ms\n' "client: mean transaction latency" "$mean" \
 echo "  -> ${pct}% of the experience is invisible to pg_stat_statements."
 echo "     A profile must add up to the response time you are fixing; this one does not, so measure at the client too."
 
+say "Where the unaccounted time goes (8 s per variant)"
+# client and server time per transaction for one pgbench variant: clients, synchronous_commit
+tx_times() {
+  reset_stats
+  PGOPTIONS="-c synchronous_commit=$2" pgbench -n -T 8 -c "$1" -j 1 -s "$PGBENCH_SCALE" >"$OUT/20_gap.out" 2>&1
+  local tx client server
+  tx=$(awk '/actually processed/ { print $NF }' "$OUT/20_gap.out")
+  client=$(awk '/latency average/ { print $4 }' "$OUT/20_gap.out")
+  server=$(q "select round((sum(total_exec_time) / $tx)::numeric, 3) from pg_stat_statements
+              where dbid = (select oid from pg_database where datname = current_database())
+                and query not ilike '%pg_stat_statements%'")
+  echo "$client $server"
+}
+read -r c1 s1 < <(tx_times 1 on)
+read -r c1off _ < <(tx_times 1 off)
+pgbench -n -T 5 -c 1 -j 1 -f "$ROOT/sql/workload_ping.pgbench" >"$OUT/20_ping.out" 2>&1
+rt=$(awk '/latency average/ { print $4 }' "$OUT/20_ping.out")
+awk -v c4="$mean" -v c1="$c1" -v s1="$s1" -v off="$c1off" -v rt="$rt" -v n="$CLIENTS" 'BEGIN {
+  trips = 7 * rt; commit = c1 - off; rest = c1 - s1 - trips - commit; if (rest < 0) rest = 0
+  printf "  %-58s %8.3f ms\n", "statement execution (pg_stat_statements, 1 client)", s1
+  printf "  %-58s %8.3f ms\n", "7 round trips (BEGIN, 5 statements, END) x " rt " ms", trips
+  printf "  %-58s %8.3f ms\n", "commit: WAL flush (synchronous_commit on minus off)", commit
+  printf "  %-58s %8.3f ms\n", "client and protocol overhead (the rest)", rest
+  printf "  %-58s %8.3f ms\n", "= one client, no competition", c1
+  printf "  %-58s %8.3f ms\n", "+ queueing with " n " clients", c4 - c1
+  printf "  %-58s %8.3f ms\n", "= the experience measured above", c4 }'
+
 cat <<EOF
 
   A requirement worth writing down looks like Millsap's two-tier specification:
