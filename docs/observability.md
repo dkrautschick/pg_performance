@@ -10,7 +10,7 @@ profile of the wrong hour.
 |---|---|---|
 | `shared_preload_libraries = 'pg_stat_statements'` | the per-statement invoice: calls, time, rows, buffers, WAL, temp | shared memory for `pg_stat_statements.max` entries; a few percent CPU on very short statements |
 | `... pg_wait_sampling` | per-process and per-`queryid` wait profiles, sampled every 10 ms (`profile_period`) | a background worker; small shared memory; not available on every managed service |
-| `... pg_stat_kcache` | real CPU (user/system) and file system I/O per statement | a `getrusage()` call per statement; requires `pg_stat_statements` |
+| `... pg_stat_kcache` | real CPU (user/system) and file system I/O per statement | a `getrusage()` call per statement; requires `pg_stat_statements`; with `io_method = worker` (default since PostgreSQL 18) reads done by I/O workers are not charged to the backend |
 | `... auto_explain` | the plan that was actually used for slow statements, in the log | with `log_analyze = on` every statement is instrumented; keep `log_timing = off` unless you need per-node times |
 
 ## Reloadable
