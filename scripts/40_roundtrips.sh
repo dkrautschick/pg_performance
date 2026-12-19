@@ -33,11 +33,27 @@ measure() { # label host port script
 }
 
 say "Start the latency proxy: +${PROXY_DELAY_MS} ms each way on port $PROXY_PORT"
+# The port must be free, otherwise the proxy cannot listen (set PROXY_PORT to another one)
+python3 -c "import socket, sys; s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(sys.argv[1])))" \
+  "$PROXY_PORT" 2>/dev/null || die "port $PROXY_PORT on 127.0.0.1 is already in use; run with PROXY_PORT=<free port>"
 python3 "$ROOT/tools/latency_proxy.py" --listen "$PROXY_PORT" --target "$PGHOST:$PGPORT" --delay-ms "$PROXY_DELAY_MS" >"$OUT/40_proxy.log" 2>&1 &
 proxy=$!
 trap 'kill $proxy 2>/dev/null || true' EXIT
-sleep 1
-psql -X -h 127.0.0.1 -p "$PROXY_PORT" -Atqc "select 1" >/dev/null || die "proxy does not answer"
+# Wait up to 10 s for it to listen. If it exits instead, show why.
+for _ in $(seq 1 20); do
+  if ! kill -0 "$proxy" 2>/dev/null; then
+    warn "the proxy exited at start ($(python3 --version 2>&1)); its output:"
+    sed 's/^/     /' "$OUT/40_proxy.log" >&2
+    die "proxy did not start"
+  fi
+  grep -q "^latency proxy" "$OUT/40_proxy.log" 2>/dev/null && break
+  sleep 0.5
+done
+grep -q "^latency proxy" "$OUT/40_proxy.log" || die "proxy did not report ready within 10 s, see $OUT/40_proxy.log"
+if ! psql -X -h 127.0.0.1 -p "$PROXY_PORT" -Atqc "select 1" >/dev/null; then
+  sed 's/^/     /' "$OUT/40_proxy.log" >&2
+  die "the proxy listens, but cannot reach PostgreSQL at $PGHOST:$PGPORT"
+fi
 ok "proxy up (pid $proxy)"
 
 say "$ROWS rows per transaction, one client, ${SECS}s per variant"
