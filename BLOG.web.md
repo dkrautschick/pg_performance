@@ -12,6 +12,7 @@
 - Load adds queueing and coherency delay; size against the knee and a percentile, and cap active connections near the cores.
 - For vector search, recall is part of performance: a filtered HNSW query returned 0.3 of 10 rows without an error on pgvector's pre-1.0 defaults. pgvector 1.0 fixes the default at seven times the latency and within a scan budget; a plain B-tree was faster and exact. Measure recall, rows and memory, not only milliseconds.
 - GPUs, vector databases and bigger instances are all "upgrade the hardware": the last step of Method R, after the profile says so.
+- On Aiven for PostgreSQL the method stays the same and some tools change: `pg_stat_statements` and `pg_stat_monitor` are there, `auto_explain` works per session, `pg_wait_sampling` and `pg_stat_kcache` are not available, and the host view comes from the platform metrics.
 
 ## Nuremberg, November 2013
 
@@ -106,7 +107,7 @@ Oracle people are spoiled (I was one): extended SQL trace, ASH, AWR, ADDM, and t
 - **`auto_explain`** (contrib): the plan, with buffers, of every statement slower than a threshold, in the log. The only way to see the plan that *was* used at 03:12, not the plan you get when you try it at 10:00.
 - **Logging plus [pgBadger](https://pgbadger.darold.net/)**: `log_min_duration_statement`, `log_lock_waits`, `log_temp_files = 0`, `log_checkpoints`, `log_autovacuum_min_duration`, a `log_line_prefix` with application name, client and `%Q` (query id). Cheap, boring, and the place where 'what happened last night' usually is.
 
-The catch, and the reason for my 2024 talk: in PostgreSQL every relevant piece of information is there, *but only for now*. Statistics are cumulative since the last reset, wait samples live in a ring buffer, `pg_stat_activity` is a snapshot. A profile needs a time window. So you need snapshots in a repository: [pg_profile](https://github.com/zubkov-andrei/pg_profile) does exactly that in pure PL/pgSQL (samples of `pg_stat_statements`, `pg_stat_kcache`, `pg_wait_sampling` and the statistics views, every 30 minutes from cron, with baselines and diff reports between two windows). [pgwatch](https://github.com/cybertec-postgresql/pgwatch) and similar tools do the same as time series. Which one you choose matters less than having one *before* the incident. On managed services, check which of these extensions are available; not all of them are everywhere.
+The catch, and the reason for my 2024 talk: in PostgreSQL every relevant piece of information is there, *but only for now*. Statistics are cumulative since the last reset, wait samples live in a ring buffer, `pg_stat_activity` is a snapshot. A profile needs a time window. So you need snapshots in a repository: [pg_profile](https://github.com/zubkov-andrei/pg_profile) does exactly that in pure PL/pgSQL (samples of `pg_stat_statements`, `pg_stat_kcache`, `pg_wait_sampling` and the statistics views, every 30 minutes from cron, with baselines and diff reports between two windows). [pgwatch](https://github.com/cybertec-postgresql/pgwatch) and similar tools do the same as time series. Which one you choose matters less than having one *before* the incident. On managed services, check which of these extensions are available; not all of them are everywhere. For Aiven for PostgreSQL, the section near the end of this post maps each of them.
 
 ### A profile, read like an invoice
 
@@ -296,7 +297,7 @@ pgvector 0.8 added iterative index scans for exactly this case: the scan keeps w
 
 If you upgrade to pgvector 1.0, read its upgrade notes: the same change can slow down queries that filter on the distance itself (`WHERE embedding <-> $1 < 0.5`), and the documented fix is a materialized CTE.
 
-**On Aiven for PostgreSQL:** at the time of writing, the [Aiven extension list](https://aiven.io/docs/products/postgresql/reference/list-of-extensions-for-each-version) shows pgvector 0.8.7 for PostgreSQL 16 to 19. Iterative scans are therefore off by default, and an unchanged filtered query gets the first row of the table above. Switch them on for your session with `SET hnsw.iterative_scan = strict_order` (the 1.0 default) or `relaxed_order`, or for a single query with `SET LOCAL` inside its transaction; both modes exist since pgvector 0.8. `pg_stat_statements` is available on Aiven too, so the per-statement invoice from this post works there as well.
+**On Aiven for PostgreSQL:** at the time of writing, the [Aiven extension list](https://aiven.io/docs/products/postgresql/reference/list-of-extensions-for-each-version) shows pgvector 0.8.7 for PostgreSQL 16 to 19. Iterative scans are therefore off by default, and an unchanged filtered query gets the first row of the table above. Switch them on for your session with `SET hnsw.iterative_scan = strict_order` (the 1.0 default) or `relaxed_order`, or for a single query with `SET LOCAL` inside its transaction; both modes exist since pgvector 0.8. The section on Aiven for PostgreSQL near the end of this post maps the rest of the toolbox.
 
 ### Memory is the capacity that matters
 
@@ -349,6 +350,35 @@ My expectation for the next years, and it is one: GPUs will show up next to Post
 
 > The question to ask a vendor is the same as for any other upgrade: *which line of my profile does this make shorter, and by how much?* If the answer is a peak TFLOPS number, you were handed a surrogate measure.
 
+## The same method on Aiven for PostgreSQL
+
+Everything above runs on a server you control: you choose the extensions, you edit `postgresql.conf`, you read the kernel's counters. On a managed platform part of that is the provider's job, and part of it is simply not visible from inside the database. Transparency first: I work at Aiven. Here is how the toolbox of this post maps to Aiven for PostgreSQL, checked against the Aiven documentation and a live service in December 2026.
+
+| Tool in this post | On Aiven for PostgreSQL | How, or what to use instead |
+|---|---|---|
+| `pg_stat_statements` | Available | `CREATE EXTENSION pg_stat_statements`; `pg.pg_stat_statements.track` is an advanced parameter. The same numbers come back from the API, `avn service queries` and the Aiven MCP server. |
+| `track_io_timing`, `log_min_duration_statement`, `log_temp_files` | Advanced parameters | `pg.track_io_timing` is off by default. Switch it on, or the I/O columns of the invoice stay empty. |
+| `auto_explain` | Per session, through `aiven_extras` | `SELECT aiven_extras.auto_explain_load();`, then `aiven_extras.set_auto_explain_log_min_duration('500')` and the other `set_auto_explain_*` functions. It applies to the session that loads it, not to the whole server. |
+| `pg_wait_sampling` | Not available | **Monitoring > Current queries** in the Console for the moment; over time, tools that collect `pg_stat_activity` periodically, such as pgwatch or Datadog Database Monitoring. |
+| `pg_stat_kcache` | Not available, and mostly not needed | You do not run the host, so its CPU, disk and network come from the platform metrics (Prometheus, Grafana, Datadog). Per-statement CPU time is in `pg_stat_monitor`. |
+| `pg_profile` | Not available | Snapshots from outside the database: pgwatch, the metrics and logs integrations, Datadog Database Monitoring. |
+| Logs for pgBadger | Through integrations | Aiven for OpenSearch, Apache Kafka, remote syslog or Datadog. |
+| Connection pooler | Built in | PgBouncer pools, transaction mode by default (Startup plans and up). |
+| Read replica for the report | Built in | Also in another region or cloud. |
+| `pgvector` | 0.8.7 | Iterative scans are off by default, see the filter section. `pgvectorscale` 0.9.1 is available too. |
+
+Four of those lines deserve more than a table cell.
+
+**`pg_stat_monitor` fills three gaps of this post at once.** Switch on the advanced parameter `pg_stat_monitor_enable` (the service restarts), then run `CREATE EXTENSION pg_stat_monitor`. Per statement it keeps a response-time histogram (`resp_calls`), which gets you much closer to the percentiles `pg_stat_statements` does not have. It keeps its statistics in time buckets (`bucket_start_time`, up to ten of them), which gives you a short rolling window without a snapshot repository. And it records `cpu_user_time` and `cpu_sys_time`, the part of `pg_stat_kcache` that answers "was it really CPU?". The Aiven documentation warns that `pg_stat_statements` results for utility commands become unreliable while it is on, so decide which of the two is your source of truth.
+
+**The kernel view is the platform's job.** On my lab server, `pg_stat_kcache` showed that the report spent 5 of its 15 seconds on the CPU and the rest in the run queue. From inside a managed database you cannot see the run queue, and you do not need an extension for it: the per-node CPU, disk and network metrics come out of the service through the metrics integration into Prometheus, Grafana or Datadog. Put them next to the statement profile, and you can still tell "slow statement" from "busy box".
+
+**The history lives outside the database.** Without `pg_profile`, the snapshots come from a collector that connects from outside. pgwatch does exactly that; I put together a [template](https://github.com/dkrautschick/aiven-runtime-pgwatch-template) that runs pgwatch and its Grafana dashboards as Aiven application services next to a small PostgreSQL store. Datadog Database Monitoring and the metrics integration are the other routes.
+
+**The AI Database Optimizer** in the Console (**Monitoring > Database optimizer**) analyses slow queries, schema and index cardinality and suggests indexes and rewrites, without reading the table data. In Method R terms it helps with one step: eliminating the calls inside a statement. It does not know which experience matters to your users, so you still pick the experience first and check that the profile adds up.
+
+The client-side and load lessons apply unchanged, and some of them more: on a managed service the network between your application and the database is real, so keep the application in the same cloud region as the service, and use the built-in pooler to keep the number of active backends near the knee. One honest caveat: the companion scripts are written for a server you control, and I have not run them against an Aiven service.
+
 ## For the three people in the room
 
 ### For the DBA
@@ -392,6 +422,7 @@ Everything in this post is open source and runs on a laptop or a small VM. Clone
 - Mageirakos, André, Kabić, Wu, Chronis, Alonso, *To GPU or Not to GPU: Vector Search in Relational Engines*, arXiv:2605.15957, May 2026.
 - Neil J. Gunther, *Guerrilla Capacity Planning* (Universal Scalability Law).
 - PostgreSQL Global Development Group, [*PostgreSQL 19 Released!*](https://postgresql.org/about/news/postgresql-19-released-3449), 19 November 2026.
+- Aiven for PostgreSQL documentation: [extensions](https://aiven.io/docs/products/postgresql/reference/list-of-extensions), [advanced parameters](https://aiven.io/docs/products/postgresql/reference/advanced-params), [connection pooling](https://aiven.io/docs/products/postgresql/concepts/pg-connection-pooling), [AI database optimizer](https://aiven.io/docs/products/postgresql/howto/ai-insights); [aiven-extras](https://github.com/aiven/aiven-extras) for `auto_explain`; [pg_stat_monitor](https://github.com/percona/pg_stat_monitor).
 - Aiven, [Extension versions per PostgreSQL release](https://aiven.io/docs/products/postgresql/reference/list-of-extensions-for-each-version), Aiven for PostgreSQL documentation.
 - pgvector [1.0.0 changelog and upgrade notes](https://github.com/pgvector/pgvector/blob/v1.0.0/CHANGELOG.md), 8 December 2026.
 - Tools: [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html), [auto_explain](https://www.postgresql.org/docs/current/auto-explain.html), [pg_wait_sampling](https://github.com/postgrespro/pg_wait_sampling), [pg_stat_kcache](https://github.com/powa-team/pg_stat_kcache), [pg_profile](https://github.com/zubkov-andrei/pg_profile), [pgBadger](https://pgbadger.darold.net/), [pgvector](https://github.com/pgvector/pgvector), [pg_cuvs](https://github.com/pg-cuvs/pg_cuvs).
