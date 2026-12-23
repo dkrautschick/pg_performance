@@ -365,7 +365,8 @@ Everything above runs on a server you control: you choose the extensions, you ed
 | Logs for pgBadger | Through integrations | Aiven for OpenSearch, Apache Kafka, remote syslog or Datadog. |
 | Connection pooler | Built in | PgBouncer pools, transaction mode by default (Startup plans and up). |
 | Read replica for the report | Built in | Also in another region or cloud. |
-| `pgvector` | 0.8.7 | Iterative scans are off by default, see the filter section. `pgvectorscale` is offered on older major versions, but not on PostgreSQL 19. |
+| `pgvector` | 0.8.7 | Iterative scans are off by default, see the filter section. |
+| `pgvectorscale` | 0.9.1 on PostgreSQL 18 | Not yet available on PostgreSQL 19; it is coming in a later update. |
 
 Four of those lines deserve more than a table cell.
 
