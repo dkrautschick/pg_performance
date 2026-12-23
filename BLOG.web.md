@@ -20,11 +20,11 @@ Some talks you forget on the way to the coffee. Some you carry around for a deca
 
 What stuck was not a trick. It was a way of asking the question. Millsap is the person behind Method R, the Oracle trace-file profilers and the book *Optimizing Oracle Performance*, yet the talk was barely about Oracle. It was about what performance *is*, in words that work for any database, any programming language and any manager. The paper behind it, first published in 2010 in ACM Queue and Communications of the ACM and today chapter 1 of [*The Method R Guide to Mastering Oracle Trace Data*](https://method-r.com/wp-content/uploads/2018/07/TCAP-from-MOTD2.pdf), is still the best thirty pages on the topic I know.
 
-Since then I changed databases, from Oracle to PostgreSQL, and audiences, from DBA teams to developers and the people who sign the cloud bill. I gave talks about performance analysis in PostgreSQL in Prague (2022) and Paris (2024). And now the questions I get are about vector search, RAG pipelines and whether we should all buy GPUs. Interestingly, Millsap's paper answers most of those too. This post is my attempt to retell it for PostgreSQL in 2026: for the DBA who has seen everything, for the developer who just wants the endpoint to be fast, and for the decision maker who has to choose between a bigger instance, a vector database and "the AI team's GPU budget".
+Since then I changed databases, from Oracle to PostgreSQL, and audiences, from DBA teams to developers and the people who sign the cloud bill. For years I have been giving a talk about performance analysis in PostgreSQL at conferences, in Prague, in Paris and elsewhere. And now the questions I get are about vector search, RAG pipelines and whether we should all buy GPUs. Interestingly, Millsap's paper answers most of those too. This post is my attempt to retell it for PostgreSQL in 2026: for the DBA who has seen everything, for the developer who just wants the endpoint to be fast, and for the decision maker who has to choose between a bigger instance, a vector database and "the AI team's GPU budget".
 
 ## "The system is slow" is not a sentence
 
-Every performance problem I have ever been called for started with one of two sentences. *"The system is slow."* Bad. *"The system was slow."* Worse. (It is in my 2022 slides, and it is still true.)
+Every performance problem I have ever been called for started with one of two sentences. *"The system is slow."* Bad. *"The system was slow."* Worse. (It is on a slide of my performance talk, and it is still true.)
 
 Millsap's first move is to take the sentence apart. A **task** is a business unit of work: "book order", "search the knowledge base", "answer the customer's question". An **experience** is one execution of a task by one person at one moment. **Response time** is the duration of an experience. **Throughput** is how many experiences complete per unit of time. And then the sentence that changed how I write tickets:
 
@@ -95,7 +95,7 @@ while performance is not economically optimal
     else                                            -> upgrade the hardware
 ```
 
-Note what is at the end of the list. Hardware is the last resort, not the first. "Kill it with iron" (my 2022 slide calls it KIWI) is sometimes right, but only after you have proven the calls are necessary and already run at full speed.
+Note what is at the end of the list. Hardware is the last resort, not the first. "Kill it with iron" (my talk calls it KIWI) is sometimes right, but only after you have proven the calls are necessary and already run at full speed.
 
 ### What PostgreSQL gives you for a profile
 
@@ -107,7 +107,7 @@ Oracle people are spoiled (I was one): extended SQL trace, ASH, AWR, ADDM, and t
 - **`auto_explain`** (contrib): the plan, with buffers, of every statement slower than a threshold, in the log. The only way to see the plan that *was* used at 03:12, not the plan you get when you try it at 10:00.
 - **Logging plus [pgBadger](https://pgbadger.darold.net/)**: `log_min_duration_statement`, `log_lock_waits`, `log_temp_files = 0`, `log_checkpoints`, `log_autovacuum_min_duration`, a `log_line_prefix` with application name, client and `%Q` (query id). Cheap, boring, and the place where 'what happened last night' usually is.
 
-The catch, and the reason for my 2024 talk: in PostgreSQL every relevant piece of information is there, *but only for now*. Statistics are cumulative since the last reset, wait samples live in a ring buffer, `pg_stat_activity` is a snapshot. A profile needs a time window. So you need snapshots in a repository: [pg_profile](https://github.com/zubkov-andrei/pg_profile) does exactly that in pure PL/pgSQL (samples of `pg_stat_statements`, `pg_stat_kcache`, `pg_wait_sampling` and the statistics views, every 30 minutes from cron, with baselines and diff reports between two windows). [pgwatch](https://github.com/cybertec-postgresql/pgwatch) and similar tools do the same as time series. Which one you choose matters less than having one *before* the incident. On managed services, check which of these extensions are available; not all of them are everywhere. For Aiven for PostgreSQL, the section near the end of this post maps each of them.
+The catch, and a point my talk keeps coming back to: in PostgreSQL every relevant piece of information is there, *but only for now*. Statistics are cumulative since the last reset, wait samples live in a ring buffer, `pg_stat_activity` is a snapshot. A profile needs a time window. So you need snapshots in a repository: [pg_profile](https://github.com/zubkov-andrei/pg_profile) does exactly that in pure PL/pgSQL (samples of `pg_stat_statements`, `pg_stat_kcache`, `pg_wait_sampling` and the statistics views, every 30 minutes from cron, with baselines and diff reports between two windows). [pgwatch](https://github.com/cybertec-postgresql/pgwatch) and similar tools do the same as time series. Which one you choose matters less than having one *before* the incident. On managed services, check which of these extensions are available; not all of them are everywhere. For Aiven for PostgreSQL, the section near the end of this post maps each of them.
 
 ### A profile, read like an invoice
 
@@ -417,8 +417,7 @@ Everything in this post is open source and runs on a laptop or a small VM. Clone
 
 - Cary Millsap, *Thinking Clearly about Performance*, chapter 1 of *The Method R Guide to Mastering Oracle Trace Data*, 2nd edition (2016); [PDF from Method R](https://method-r.com/wp-content/uploads/2018/07/TCAP-from-MOTD2.pdf). First published 2010 in ACM Queue and Communications of the ACM.
 - Cary Millsap, Jeff Holt, *Optimizing Oracle Performance*, O'Reilly 2003 (Method R).
-- Dirk Krautschick, *Pro-active performance analysis in PostgreSQL*, Prague PostgreSQL Developer Day 2022, [slides](https://archive.p2d2.cz/files/20220602_dkrautschick_PragDevDay_Performance.pdf).
-- Dirk Krautschick, *Sustainable Database Performance Profiling in PostgreSQL*, PG Day Paris 2024, [slides](https://www.postgresql.eu/events/pgdayparis2024/sessions/session/5067/slides/482/20240314_dkrautschick_PGdayParis_SustainableDatabasePerformanceProfilingInPostgreSQL.pdf).
+- Dirk Krautschick, my talk on performance analysis and profiling in PostgreSQL, given at conferences over several years; slides for example from [Prague PostgreSQL Developer Day 2022](https://archive.p2d2.cz/files/20220602_dkrautschick_PragDevDay_Performance.pdf) and [PG Day Paris 2024](https://www.postgresql.eu/events/pgdayparis2024/sessions/session/5067/slides/482/20240314_dkrautschick_PGdayParis_SustainableDatabasePerformanceProfilingInPostgreSQL.pdf).
 - Mageirakos, André, Kabić, Wu, Chronis, Alonso, *To GPU or Not to GPU: Vector Search in Relational Engines*, arXiv:2605.15957, May 2026.
 - Neil J. Gunther, *Guerrilla Capacity Planning* (Universal Scalability Law).
 - PostgreSQL Global Development Group, [*PostgreSQL 19 Released!*](https://postgresql.org/about/news/postgresql-19-released-3449), 19 November 2026.
