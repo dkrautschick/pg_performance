@@ -20,7 +20,7 @@ ACM and today chapter 1 of [*The Method R Guide to Mastering Oracle Trace Data*]
 is still the best thirty pages on the topic I know.
 
 Since then I changed databases, from Oracle to PostgreSQL, and audiences, from DBA teams to developers and the people who sign the cloud
-bill. For years I have been giving a talk about performance analysis in PostgreSQL at conferences, in Prague, in Paris and elsewhere. And now the questions I get are about vector
+bill. For years I have been giving a talk about performance analysis in PostgreSQL at conferences, in Prague, in Paris and elsewhere. Much of that talk rests on what I learned in Nuremberg, and, a bit to my shame, after all those years and all those slides I never once gave Cary the credit for it. So this post is also an overdue thank you. And now the questions I get are about vector
 search, RAG pipelines and whether we should all buy GPUs. Interestingly, Millsap's paper answers most of those too. This post is my attempt
 to retell it for PostgreSQL in 2026: for the DBA who has seen everything, for the developer who just wants the endpoint to be fast, and for the
 decision maker who has to choose between a bigger instance, a vector database and "the AI team's GPU budget".
